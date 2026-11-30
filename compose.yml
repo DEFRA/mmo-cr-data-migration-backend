@@ -39,7 +39,7 @@ services:
 
   ################################################################################
 
-  cdp-node-backend-template:
+  mmo-cr-data-migration-backend:
     build:
       context: .
       target: development
