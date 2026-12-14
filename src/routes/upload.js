@@ -11,11 +11,12 @@ export const uploadRoute = [
 
         await upload(objectKey, input)
 
-        return h.response({
-          message: 'File uploaded successfully',
-          objectKey
-        }).code(200)
-
+        return h
+          .response({
+            message: 'File uploaded successfully',
+            objectKey
+          })
+          .code(200)
       } catch (error) {
         console.error('Upload failed:', error)
         throw Boom.internal('Failed to upload file')
