@@ -3,17 +3,24 @@ import {
   PutObjectCommand,
   GetObjectCommand
 } from '@aws-sdk/client-s3'
+import { config } from '#/config.js'
 
 const s3Client = new S3Client({
   region: 'eu-west-2'
 })
 
-const bucketName = process.env.AWS_BUCKET_NAME
+function getBucketName() {
+  const bucketName = config.get('aws.bucketName')
+  if (!bucketName) {
+    throw new Error('AWS_BUCKET_NAME is not configured')
+  }
+  return bucketName
+}
 
-async function upload(objectKey, input) {
+export async function upload(objectKey, input) {
   await s3Client.send(
     new PutObjectCommand({
-      Bucket: bucketName,
+      Bucket: getBucketName(),
       Key: objectKey,
       Body: JSON.stringify(input),
       ContentType: 'application/json'
@@ -26,7 +33,7 @@ async function upload(objectKey, input) {
 async function getJsonBlob(objectKey) {
   const response = await s3Client.send(
     new GetObjectCommand({
-      Bucket: bucketName,
+      Bucket: getBucketName(),
       Key: objectKey
     })
   )
@@ -37,8 +44,16 @@ async function getJsonBlob(objectKey) {
 
 // functionality of migration
 
+function toDate(value) {
+  const date = new Date(value?.$date ?? value)
+  if (Number.isNaN(date.getTime())) {
+    throw new Error(`Invalid date: ${JSON.stringify(value)}`)
+  }
+  return date
+}
+
 function formatMongoDate(mongoDate) {
-  const d = new Date(mongoDate.$date)
+  const d = toDate(mongoDate)
 
   return (
     [
@@ -57,6 +72,7 @@ function formatMongoDate(mongoDate) {
 
 function mapSpeciesCaught(catch_) {
   const id = catch_.species.mmoId
+  const weight = Number(catch_.weightInKg ?? 0)
 
   return {
     id,
@@ -66,25 +82,35 @@ function mapSpeciesCaught(catch_) {
     weightAboveMinimumKg:
       catch_.catchType !== 'DISCARDED' &&
       catch_.specifiedSizeDistribution === 'LSC'
-        ? catch_.weightInKg
+        ? weight
         : 0,
 
     weightBelowMinimumKg:
       catch_.catchType !== 'DISCARDED' &&
       catch_.specifiedSizeDistribution === 'BMS'
-        ? catch_.weightInKg
+        ? weight
         : 0,
 
-    weightLegallyDiscardedKg:
-      catch_.catchType === 'DISCARDED' ? catch_.weightInKg : 0,
+    weightLegallyDiscardedKg: catch_.catchType === 'DISCARDED' ? weight : 0,
 
     weightPrecision: 'oneDecimalPoint'
   }
 }
 
-async function createCatchRecord(version, DEP, FO, ARR, createdDate) {
+function sameCalendarDate(first, second) {
+  const firstDate = toDate(first)
+  const secondDate = toDate(second)
+
+  return (
+    firstDate.getUTCFullYear() === secondDate.getUTCFullYear() &&
+    firstDate.getUTCMonth() === secondDate.getUTCMonth() &&
+    firstDate.getUTCDate() === secondDate.getUTCDate()
+  )
+}
+
+async function createCatchRecord(version, DEP, FO, ARR, portLookup) {
   const speciesCaught = ARR.fishingActivities
-    .flatMap((activity) => activity.specifiedCatches)
+    .flatMap((activity) => activity.specifiedCatches ?? [])
     .filter((catch_) => catch_.catchType === 'KEPT_IN_NET')
     .map(mapSpeciesCaught)
 
@@ -98,9 +124,10 @@ async function createCatchRecord(version, DEP, FO, ARR, createdDate) {
         .map(mapSpeciesCaught)
     }))
 
-  const startedAndFinishedToday =
-    DEP?.fishingActivities?.[0]?.occurrence ===
+  const startedAndFinishedToday = sameCalendarDate(
+    DEP?.fishingActivities?.[0]?.occurrence,
     ARR?.fishingActivities?.[0]?.occurrence
+  )
 
   const depLocationId =
     DEP?.fishingActivities?.[0]?.relatedFLUXLocations?.find(
@@ -124,17 +151,16 @@ async function createCatchRecord(version, DEP, FO, ARR, createdDate) {
 
   const VSR = ARR ?? FO ?? DEP
 
-  const portMap = await getJsonBlob('p0data.json')
-
-  const portLookup = Object.fromEntries(portMap.map((g) => [g.id, g.name]))
+  const createdAt = toDate(DEP.creation)
+  const submittedAt = toDate(ARR.creation ?? FO.creation ?? DEP.creation)
 
   return {
     _id: `${DEP.specifiedFishingTrip.euTripId}_v${version}`,
     schemaVersion: 1,
-    catchRecordReference: `${VSR.specifiedVesselTransportMeans.registrationVesselCountry}-${VSR.specifiedVesselTransportMeans.ids.cfr}-${formatMongoDate(createdDate)}`,
+    catchRecordReference: `${VSR.specifiedVesselTransportMeans.registrationVesselCountry}-${VSR.specifiedVesselTransportMeans.ids.cfr}-${formatMongoDate(createdAt)}`,
     ownerUserId: DEP.specifiedVesselTransportMeans.mmoId,
     status: 'SUBMITTED',
-    version: 1,
+    version,
     numberOfSubmissions: version,
     hasUnsubmittedChanges: false,
 
@@ -151,8 +177,8 @@ async function createCatchRecord(version, DEP, FO, ARR, createdDate) {
 
     trip: {
       startedAndFinishedToday,
-      dateStarted: DEP.fishingActivities[0].occurrence,
-      dateEnded: ARR.fishingActivities[0].occurrence,
+      dateStarted: toDate(DEP.fishingActivities[0].occurrence),
+      dateEnded: toDate(ARR.fishingActivities[0].occurrence),
 
       departurePort: {
         id: depLocationId,
@@ -179,13 +205,18 @@ async function createCatchRecord(version, DEP, FO, ARR, createdDate) {
 
     artifacts: [],
 
-    createdAt: createdDate,
+    createdAt,
     createdBy: DEP.specifiedVesselTransportMeans.mmoId,
-    updatedAt: DEP.creation,
+    updatedAt: submittedAt,
     updatedBy: DEP.specifiedVesselTransportMeans.mmoId,
-    submittedAt: DEP.creation,
+    submittedAt,
     submittedBy: DEP.specifiedVesselTransportMeans.mmoId,
-    completedAt: DEP.creation,
+    completedAt: toDate(
+      ARR.fishingActivities[0].occurrence ??
+        ARR.creation ??
+        FO.creation ??
+        DEP.creation
+    ),
     completedBy: DEP.specifiedVesselTransportMeans.mmoId
   }
 }
@@ -193,124 +224,136 @@ async function createCatchRecord(version, DEP, FO, ARR, createdDate) {
 export async function mainLoop(filename) {
   const successfulIds = []
   const errorReport = []
-  const errorReportname = `${filename}_MigrationReport_${new Date().toISOString().replace(/[:.]/g, '-')}`
-
-  // file open
+  const reportFilename = `${filename.replace(/\.json$/i, '')}_MigrationReport_${new Date().toISOString().replace(/[:.]/g, '-')}.json`
+  let status = 'completed'
   let data
+  let portLookup
+
   try {
     data = await getJsonBlob(filename)
+    if (!Array.isArray(data)) {
+      throw new Error('Migration input must contain a JSON array')
+    }
   } catch (err) {
-    console.error('Failed to read file:', err.message)
     errorReport.push({
       Error: `Failed to read file ${filename}`,
       message: err.message
     })
-    await upload(errorReportname, {
-      'Successful Migrations': successfulIds,
-      Errors: errorReport
-    })
-    return null
+    status = 'failed'
   }
 
-  // Generate a distinct list of id's to loop through
-  const euIds = [
-    ...new Set(data.map((doc) => doc.specifiedFishingTrip?.euTripId))
-  ]
-  console.log(`ID list generated: ${euIds}`)
-
-  for (const euId of euIds) {
-    console.log(euId)
-
-    const depDocs = data
-      .filter(
-        (d) =>
-          d.specifiedFishingTrip?.euTripId === euId &&
-          d.fishingActivities?.[0]?.type === 'DEPARTURE'
+  if (status !== 'failed') {
+    try {
+      const portMap = await getJsonBlob('p0data.json')
+      if (!Array.isArray(portMap)) {
+        throw new Error('p0data.json must contain a JSON array')
+      }
+      portLookup = Object.fromEntries(
+        portMap.map((port) => [port.id, port.name])
       )
-      .sort((a, b) => new Date(a.creation.$date) - new Date(b.creation.$date))
+    } catch (err) {
+      errorReport.push({
+        Error: 'Failed to read port lookup file p0data.json',
+        message: err.message
+      })
+      status = 'failed'
+    }
+  }
 
-    const foDocs = data
-      .filter(
-        (d) =>
-          d.specifiedFishingTrip?.euTripId === euId &&
-          d.fishingActivities?.[0]?.type === 'FISHING_OPERATION'
+  if (status !== 'failed') {
+    const euIds = [
+      ...new Set(
+        data.map((doc) => doc.specifiedFishingTrip?.euTripId).filter(Boolean)
       )
-      .sort((a, b) => new Date(a.creation.$date) - new Date(b.creation.$date))
+    ]
 
-    const arrDocs = data
-      .filter(
-        (d) =>
-          d.specifiedFishingTrip?.euTripId === euId &&
-          d.fishingActivities?.[0]?.type === 'ARRIVAL'
-      )
-      .sort((a, b) => new Date(a.creation.$date) - new Date(b.creation.$date))
-
-    console.log('Documents found')
-    console.log(depDocs)
-
-    for (
-      let i = 0;
-      i < Math.max(depDocs.length, arrDocs.length, arrDocs.length);
-      i++
-    ) {
-      let output
-      let uploadSucceeded = false
-      const databaseSucceeded = false
-      const recordId = `${euId}_v${i + 1}`
-
-      try {
-        output = await createCatchRecord(
-          i + 1,
-          depDocs[Math.min(i, depDocs.length - 1)],
-          foDocs[Math.min(i, depDocs.length - 1)],
-          arrDocs[Math.min(i, depDocs.length - 1)],
-          depDocs[0].creation
+    for (const euId of euIds) {
+      const depDocs = data
+        .filter(
+          (d) =>
+            d.specifiedFishingTrip?.euTripId === euId &&
+            d.fishingActivities?.[0]?.type === 'DEPARTURE'
         )
-        // console.log(output)
-      } catch (err) {
-        console.error(`createCatchRecord failed for ${recordId}`, err)
-        errorReport.push({
-          Error: `unable to transform ${recordId}`,
-          record: [
-            depDocs[Math.min(i, depDocs.length - 1)],
-            foDocs[Math.min(i, depDocs.length - 1)],
-            arrDocs[Math.min(i, depDocs.length - 1)]
-          ]
-        })
-        continue
-      }
+        .sort((a, b) => toDate(a.creation) - toDate(b.creation))
 
-      try {
-        await upload(`${euId}_v${i + 1}`, output)
-        uploadSucceeded = true
-      } catch (err) {
-        console.error(`database save failed for ${recordId}`, err)
-        errorReport.push({
-          Error: `unable to upload to s3 ${recordId}`,
-          record: output
-        })
-      }
+      const foDocs = data
+        .filter(
+          (d) =>
+            d.specifiedFishingTrip?.euTripId === euId &&
+            d.fishingActivities?.[0]?.type === 'FISHING_OPERATION'
+        )
+        .sort((a, b) => toDate(a.creation) - toDate(b.creation))
 
-      if (i === Math.max(depDocs.length, arrDocs.length, arrDocs.length) - 1) {
+      const arrDocs = data
+        .filter(
+          (d) =>
+            d.specifiedFishingTrip?.euTripId === euId &&
+            d.fishingActivities?.[0]?.type === 'ARRIVAL'
+        )
+        .sort((a, b) => toDate(a.creation) - toDate(b.creation))
+
+      const versionCount = Math.max(
+        depDocs.length,
+        foDocs.length,
+        arrDocs.length
+      )
+
+      for (let i = 0; i < versionCount; i++) {
+        const recordId = `${euId}_v${i + 1}`
+        const departure = depDocs[Math.min(i, depDocs.length - 1)]
+        const fishingOperation = foDocs[Math.min(i, foDocs.length - 1)]
+        const arrival = arrDocs[Math.min(i, arrDocs.length - 1)]
+
         try {
-          console.log('To database')
+          const output = await createCatchRecord(
+            i + 1,
+            departure,
+            fishingOperation,
+            arrival,
+            portLookup
+          )
+
+          await upload(`${euId}_v${i + 1}`, output)
+          successfulIds.push(recordId)
         } catch (err) {
-          console.error(`database save failed for ${recordId}`, err)
+          errorReport.push({
+            Error: `Failed to migrate ${recordId}`,
+            message: err.message
+          })
         }
       }
-
-      if (
-        uploadSucceeded &&
-        (i !== Math.max(depDocs.length, foDocs.length, arrDocs.length) - 1 ||
-          databaseSucceeded)
-      ) {
-        successfulIds.push(recordId)
-      }
     }
+  }
 
-    await upload(errorReportname, {
+  let reportSaved = true
+  try {
+    await upload(reportFilename, {
       'Successful Migrations': successfulIds,
       Errors: errorReport
     })
+  } catch (err) {
+    reportSaved = false
+    errorReport.push({
+      Error: `Failed to save migration report ${reportFilename}`,
+      message: err.message
+    })
+  }
+
+  if (status !== 'failed' && errorReport.length > 0) {
+    status = 'completed_with_errors'
+  }
+
+  return {
+    status,
+    message:
+      status === 'failed'
+        ? errorReport[0].message
+        : status === 'completed_with_errors'
+          ? `Migration completed with ${errorReport.length} error(s): ${errorReport[0].message ?? errorReport[0].Error}`
+          : `Migration completed successfully for ${successfulIds.length} record(s).`,
+    successfulMigrations: successfulIds,
+    errors: errorReport,
+    reportFile: reportFilename,
+    reportSaved
   }
 }
