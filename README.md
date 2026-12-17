@@ -119,6 +119,17 @@ git config --global core.autocrlf false
 | `GET: /health`       | Health                         |
 | `GET: /example    `  | Example API (remove as needed) |
 | `GET: /example/<id>` | Example API (remove as needed) |
+| `POST: /upload`      | Upload a JSON array to S3      |
+| `POST: /migration`   | Migrate an uploaded JSON file  |
+
+Set `AWS_BUCKET_NAME` to the S3 bucket used for uploads, migrations, reports,
+and the required `p0data.json` port lookup file. The lookup file must already
+exist in that bucket before running a migration. Uploading `p0data.json` via
+the application is rejected to protect the lookup data.
+
+The local Compose environment uses the `mmo-cr-data-migration` bucket. In CDP,
+set `AWS_BUCKET_NAME` to the provisioned bucket name in the backend service
+configuration.
 
 ## Development helpers
 

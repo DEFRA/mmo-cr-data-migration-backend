@@ -49,6 +49,15 @@ export const config = convict({
     default: 'local',
     env: 'ENVIRONMENT'
   },
+  aws: {
+    bucketName: {
+      doc: 'S3 bucket used for migration inputs, port lookup, outputs, and reports',
+      format: String,
+      nullable: true,
+      default: null,
+      env: 'AWS_BUCKET_NAME'
+    }
+  },
   log: {
     isEnabled: {
       doc: 'Is logging enabled',
